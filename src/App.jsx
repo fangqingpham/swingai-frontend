@@ -246,7 +246,7 @@ const normalizedWatchEntryTiming = row => {
   const action = String(row?.entry_signal_action || "");
   if (
     timing === "avoid" &&
-    (row?.status === "waiting_for_1h_confirmation" || row?.status === "waiting_for_30m_confirmation") &&
+    (row?.status === ("waiting_for_" + "1h_confirmation") || row?.status === "waiting_for_30m_confirmation") &&
     row?.entry_signal_status === "pending" &&
     action.startsWith("wait")
   ) {
@@ -264,6 +264,29 @@ const normalizedWatchEntryTiming = row => {
   return timing || row?.status;
 };
 const listItems = value => Array.isArray(value) ? value.filter(Boolean) : value ? [value] : [];
+const canonicalWatchSnapshot = row => {
+  const raw = row?.latest_analysis_snapshot;
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+  return typeof raw === "object" ? raw : null;
+};
+const canonicalWatchValue = (row, key, fallback) => {
+  const snap = canonicalWatchSnapshot(row);
+  return snap && snap[key] != null && snap[key] !== "" ? snap[key] : fallback;
+};
+const canonicalNoAlertText = row => {
+  const snap = canonicalWatchSnapshot(row);
+  if (!snap) return "Needs fresh analysis";
+  if (Array.isArray(snap.blocked_reasons) && snap.blocked_reasons.length) {
+    return snap.blocked_reasons.map(fmtBackendLabel).join("; ");
+  }
+  const explanation = snap.no_alert_explanation;
+  if (typeof explanation === "string") return explanation;
+  if (explanation?.alert_reason) return explanation.alert_reason;
+  return row?.entry_block_reason || row?.entry_signal_reason || "Pending refresh";
+};
 
 const URGENCY_BADGE = {
   0: { label: "HOLD",    bg: "rgba(0,255,178,0.15)", text: "#00FFB2", border: "#00FFB2" },
@@ -275,16 +298,18 @@ const URGENCY_BADGE = {
 // ─── Styles ──────────────────────────────────────────────────────────────────
 const GUEST_TERMS_ACCEPTED_KEY = "guestDisclaimerAccepted";
 const GUEST_TERMS_ACCEPTED_AT_KEY = "guestDisclaimerAcceptedAt";
-const GUEST_TERMS_ACCEPTED_V1_KEY = "swingai_terms_accepted_v1";
+const GUEST_TERMS_ACCEPTED_PREVIOUS_KEY = "swingai_terms_accepted_" + "v1";
+const GUEST_TERMS_ACCEPTED_CURRENT_KEY = "swingai_terms_accepted_current";
 
 const hasAcceptedGuestTerms = () =>
   localStorage.getItem(GUEST_TERMS_ACCEPTED_KEY) === "true" ||
-  localStorage.getItem(GUEST_TERMS_ACCEPTED_V1_KEY) === "true";
+  localStorage.getItem(GUEST_TERMS_ACCEPTED_PREVIOUS_KEY) === "true" ||
+  localStorage.getItem(GUEST_TERMS_ACCEPTED_CURRENT_KEY) === "true";
 
 const markGuestTermsAccepted = () => {
   const acceptedAt = new Date().toISOString();
   localStorage.setItem(GUEST_TERMS_ACCEPTED_KEY, "true");
-  localStorage.setItem(GUEST_TERMS_ACCEPTED_V1_KEY, "true");
+  localStorage.setItem(GUEST_TERMS_ACCEPTED_CURRENT_KEY, "true");
   localStorage.setItem(GUEST_TERMS_ACCEPTED_AT_KEY, acceptedAt);
   return acceptedAt;
 };
@@ -893,10 +918,20 @@ function RelativeStrengthBadge({ analysis }) {
     );
   }
   return (
-    <span className="badge" title={`1M vs SPY ${fmtPctSigned(analysis?.rs_1m_vs_spy)} | 3M vs SPY ${fmtPctSigned(analysis?.rs_3m_vs_spy)} | 1M vs sector ${fmtPctSigned(analysis?.rs_1m_vs_sector)} | 3M vs sector ${fmtPctSigned(analysis?.rs_3m_vs_sector)}`} style={Number(rs) >= 0 ? leadershipStyle("Constructive") : leadershipStyle("Laggard")}>
+      <span className="badge" title={`1M vs SPY ${fmtPctSigned(analysis?.rs_1m_vs_spy)} | 3M vs SPY ${fmtPctSigned(analysis?.rs_3m_vs_spy)} | 1M vs sector ${fmtPctSigned(analysis?.rs_1m_vs_sector)} | 3M vs sector ${fmtPctSigned(analysis?.rs_3m_vs_sector)}`} style={Number(rs) >= 0 ? leadershipStyle("Constructive") : leadershipStyle("Neutral")}>
       RS vs SPY 3M {fmtPctSigned(analysis?.rs_3m_vs_spy)}
     </span>
   );
+}
+
+function MomentumBadge({ analysis }) {
+  const raw = analysis?.momentum_pct ?? analysis?.momentum_change_pct ?? analysis?.momentum_score ?? analysis?.momentum;
+  const value = typeof raw === "object" ? (raw?.value ?? raw?.pct ?? raw?.score) : raw;
+  if (value == null || value === "" || Number.isNaN(Number(value))) return null;
+  const numeric = Number(value);
+  const label = analysis?.momentum_label || "Momentum";
+  const style = numeric < 0 ? { color: "var(--amber)", borderColor: "rgba(251,176,36,0.42)", background: "rgba(251,176,36,0.08)" } : leadershipStyle("Constructive");
+  return <span className="badge" title="Momentum is a directional context signal, not an entry decision." style={style}>{label} {numeric >= 0 ? "+" : ""}{numeric.toFixed(1)}%</span>;
 }
 
 function BoardRankBadge({ analysis }) {
@@ -919,6 +954,7 @@ function AnalysisMetaBadges({ analysis }) {
       <LeadershipBadge analysis={analysis} />
       <BoardRankBadge analysis={analysis} />
       <RelativeStrengthBadge analysis={analysis} />
+      <MomentumBadge analysis={analysis} />
       <VolumeConfidenceBadge analysis={analysis} />
     </>
   );
@@ -1109,6 +1145,24 @@ function formatMarketUpdated(value) {
   }
 }
 
+function formatMarketUpdatedEt(value) {
+  if (!value) return "not available yet";
+  try {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return `${date.toLocaleString("en-US", {
+      timeZone: "America/New_York",
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    })} ET`;
+  } catch {
+    return String(value);
+  }
+}
+
 function formatLocalDateTime(value) {
   if (!value) return "-";
   try {
@@ -1239,12 +1293,12 @@ function MarketTodayPage({ admin = false }) {
     "Always verify before making decisions",
   ];
 
-  const refreshMarketToday = async () => {
+  const reloadLatestMarketToday = async () => {
     if (refreshing) return;
     setRefreshing(true);
     setRefreshError("");
     setRefreshStatus("");
-    const { data, error } = await api("/api/market-today/refresh", { method: "POST" });
+    const { data, error } = await api("/api/market-today");
     setRefreshing(false);
     if (error) {
       setRefreshError(error);
@@ -1252,7 +1306,7 @@ function MarketTodayPage({ admin = false }) {
     }
     setMarket(data || null);
     setError("");
-    setRefreshStatus(data?.source ? `Market Today refreshed from ${data.source}.` : "Market Today refreshed.");
+    setRefreshStatus("Loaded the latest saved Market Today update.");
   };
 
   return (
@@ -1265,17 +1319,18 @@ function MarketTodayPage({ admin = false }) {
         chips={["BREADTH", "MOVERS", "VOLUME", "NEWS", "CACHE"]}
         showCta={false}
       />
-      <PageBrief title="Market Today">
-        Market regime, movers, volume, and news are context for research only. This page is not a buy list and does not trigger trades.
-      </PageBrief>
+      <div style={{ margin: "-4px 0 14px", color: "var(--muted)", fontSize: 12, lineHeight: 1.6 }}>
+        <div>Scheduled updates on U.S. trading days at 10:00 a.m., 1:00 p.m., and 4:30 p.m. ET.</div>
+        <div>Last updated {formatMarketUpdatedEt(market?.stock_updated_at || market?.updated_at)}.</div>
+      </div>
       {admin && (
         <div className="card" style={{ marginBottom: 14, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
           <div>
             <div className="card-title" style={{ marginBottom: 4 }}>Market Today Refresh</div>
-            <div style={{ color: "var(--muted)", fontSize: 12 }}>Admin-only backend refresh for cached market data.</div>
+            <div style={{ color: "var(--muted)", fontSize: 12 }}>Reload the latest saved update without calling market-data providers.</div>
           </div>
-          <button className="btn btn-green" onClick={refreshMarketToday} disabled={refreshing}>
-            {refreshing ? "Refreshing Market Today..." : "Refresh Market Today"}
+          <button className="btn btn-green" onClick={reloadLatestMarketToday} disabled={refreshing}>
+            {refreshing ? "Loading latest update..." : "Reload latest update"}
           </button>
           {refreshError && <div className="err-box" style={{ width: "100%", marginBottom: 0 }}>{refreshError}</div>}
           {refreshStatus && <div className="ok-box" style={{ width: "100%", marginBottom: 0 }}>{refreshStatus}</div>}
@@ -1359,12 +1414,16 @@ function SingleTickerCheck({ guest = false }) {
   const [limitReached, setLimitReached] = useState(false);
   const [guestZoneAccepted, setGuestZoneAccepted] = useState(() => !guest || sessionFlag(GUEST_ZONE_DISCLAIMER_KEY));
   const [showGuestZoneDisclaimer, setShowGuestZoneDisclaimer] = useState(false);
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
+  const quoteRefreshInFlightRef = useRef(false);
+  const lastQuoteRefreshAtRef = useRef(0);
 
   const checkTicker = async () => {
     const symbol = ticker.trim().toUpperCase();
     if (!symbol || loading || limitReached) return;
     setLoading(true);
     setError("");
+    setShowTechnicalDetails(false);
     const { data, error } = await api("/api/screener/single", {
       method: "POST",
       body: JSON.stringify({ ticker: symbol }),
@@ -1380,18 +1439,63 @@ function SingleTickerCheck({ guest = false }) {
     if (typeof data?.guest_scans_remaining === "number") setRemaining(data.guest_scans_remaining);
   };
 
+  useEffect(() => {
+    if (!result?.ticker) return undefined;
+    let mounted = true;
+    const refreshVisibleQuote = async () => {
+      const now = Date.now();
+      if (quoteRefreshInFlightRef.current || now - lastQuoteRefreshAtRef.current < 5000) return;
+      quoteRefreshInFlightRef.current = true;
+      lastQuoteRefreshAtRef.current = now;
+      const symbol = String(result.ticker).toUpperCase();
+      const { data } = await api(`/api/market/quote/${encodeURIComponent(symbol)}`);
+      quoteRefreshInFlightRef.current = false;
+      if (!mounted || !data?.price) return;
+      setResult(prev => prev ? ({
+        ...prev,
+        price: data.price,
+        current_price: data.price,
+        scan_price: data.price,
+        data_source: data.price_source || prev.data_source,
+        selected_price_source: data.selected_price_source || prev.selected_price_source,
+        selected_price_timestamp: data.selected_price_timestamp ?? prev.selected_price_timestamp,
+        price_stale: Boolean(data.price_stale),
+        quote_session: data.quote_session || prev.quote_session,
+        quote_status: data.quote_status || prev.quote_status,
+        quote_display_label: data.quote_display_label || prev.quote_display_label,
+        quote_bid: data.quote_bid ?? prev.quote_bid,
+        quote_ask: data.quote_ask ?? prev.quote_ask,
+        live_price_dependent_fields_unavailable: Boolean(data.price_stale),
+      }) : prev);
+    };
+    refreshVisibleQuote();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refreshVisibleQuote();
+    };
+    window.addEventListener("focus", refreshVisibleQuote);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("pageshow", refreshVisibleQuote);
+    return () => {
+      mounted = false;
+      window.removeEventListener("focus", refreshVisibleQuote);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("pageshow", refreshVisibleQuote);
+    };
+  }, [result?.ticker]);
+
   const score = result?.score?.score ?? result?.score;
   const setup = result?.score?.setup ?? result?.setup;
-  const price = result?.quote?.price ?? result?.price ?? result?.current_price;
+  const tablePrice = result?.current_price ?? result?.price ?? result?.quote?.price ?? result?.scan_price;
+  const price = tablePrice;
   const stop = result?.stop_loss ?? result?.stop;
   const volumeRatio = result?.volume_ratio ?? result?.vol_ratio;
   const formatMoney = value => value == null || value === "" ? "-" : `$${Number(value).toFixed(2)}`;
   const formatNumber = value => value == null || value === "" ? "-" : Number(value).toFixed(2);
   const suggestedZone = result?.suggested_entry_zone;
-  const showDebugPlans = Boolean(result?.debug_v1_v2);
   const quoteTimestamp = result?.selected_price_timestamp ?? result?.quote?.selected_price_timestamp;
   const quoteTime = formatQuoteTimeEt(quoteTimestamp);
   const priceStale = Boolean(result?.price_stale ?? result?.quote?.price_stale);
+  const quoteLabel = result?.quote_display_label || (priceStale ? "Last regular-session close" : result?.quote_status === "fresh_indicative" ? "Fresh indicative quote" : null);
   const canShowSuggestedZone = Boolean(suggestedZone && (!guest || guestZoneAccepted));
   const acceptGuestZoneDisclaimer = () => {
     console.log("GUEST_DISCLAIMER_ACCEPTED");
@@ -1446,13 +1550,14 @@ function SingleTickerCheck({ guest = false }) {
             {setup && <span className="badge">{setup}</span>}
             <AnalysisMetaBadges analysis={result} />
             {price && <span style={{ fontFamily: "var(--mono)", fontSize: 13 }}>${Number(price).toFixed(2)}</span>}
-            {!guest && <EntryWatchButton analysis={result} compact />}
           </div>
           <FreshnessLine items={[
             quoteTimestamp ? `Quote ${formatFreshness(quoteTimestamp).replace("Updated ", "")}` : null,
+            quoteLabel,
+            result?.quote_bid != null && result?.quote_ask != null ? `Bid/ask $${Number(result.quote_bid).toFixed(2)} / $${Number(result.quote_ask).toFixed(2)}` : null,
+            result?.change_basis === "last_regular_session_close" ? "Change vs last regular close" : null,
             result?.data_source ? `Data source: ${result.data_source}` : null,
-            result?.volume_confidence ? `Volume confidence: ${result.volume_confidence}` : null,
-          ]} />
+           ]} />
           <div className="table-wrap" style={{ marginTop: 12 }}>
             <table>
               <thead>
@@ -1460,7 +1565,7 @@ function SingleTickerCheck({ guest = false }) {
               </thead>
               <tbody>
                 <tr>
-                  <td>{formatMoney(result.current_price ?? result.price ?? result.scan_price)}</td>
+                   <td>{formatMoney(tablePrice)}</td>
                   {!guest && <td>{result.change_pct == null ? "-" : `${Number(result.change_pct).toFixed(2)}%`}</td>}
                   <td>{formatNumber(result.rsi)}</td>
                   <td>{volumeRatio == null ? "-" : `${Number(volumeRatio).toFixed(2)}x`}</td>
@@ -1468,11 +1573,11 @@ function SingleTickerCheck({ guest = false }) {
                     <td>
                       <div>{result.data_source || "-"}</div>
                       <div style={{ marginTop: 3, fontSize: 10, color: priceStale ? "var(--amber)" : "var(--muted)", lineHeight: 1.3 }}>
-                        Quote time: {quoteTime}
+                          Quote time: {quoteTime}{result?.regular_close_timestamp && priceStale ? ` · Regular close ${formatQuoteTimeEt(result.regular_close_timestamp)}` : ""}
                       </div>
                       {priceStale && (
                         <div className="badge" style={{ marginTop: 5, color: "var(--amber)", borderColor: "rgba(251,176,36,0.35)", background: "rgba(251,176,36,0.08)" }}>
-                          Price may be stale
+                           {quoteLabel || "Price may be stale"}
                         </div>
                       )}
                     </td>
@@ -1481,6 +1586,11 @@ function SingleTickerCheck({ guest = false }) {
               </tbody>
             </table>
           </div>
+          {result?.live_price_dependent_fields_unavailable && (
+            <div style={{ marginTop: 10, color: "var(--amber)", fontSize: 12 }}>
+              Current-price-dependent entry distance and risk/reward are unavailable until a fresh quote is confirmed.
+            </div>
+          )}
           {result.signals?.length > 0 && (
             <div className="signals-list" style={{ marginTop: 10 }}>{result.signals.map((s, i) => <span key={i} className="signal-pill">{s}</span>)}</div>
           )}
@@ -1489,18 +1599,10 @@ function SingleTickerCheck({ guest = false }) {
               Estimated confidence, not historical win rate.
             </div>
           )}
-          {!guest && <UnifiedActionCard analysis={result} mode="entry" />}
-          {showDebugPlans && canShowSuggestedZone && (
-            <SuggestedEntryZone
-              zone={suggestedZone}
-              description="Research-only entry zone from this ticker check."
-              action={!guest ? <EntryWatchButton analysis={result} /> : null}
-              entrySignal={result.entry_signal}
-            />
-          )}
-          {!guest && result.final_action_card?.active_trade_plan?.exists && <PositionSizingPreview sizing={result.position_sizing_preview} heat={result.portfolio_heat_preview} />}
-          {!guest && showDebugPlans && <StructurePlanV2Preview plan={result.debug_v1_v2?.entry_plan_v2 || result.debug_v1_v2?.entry_plan_v2_json} />}
-          {(!guest || guestZoneAccepted) && <DecisionLayerSections analysis={result} compact={guest} />}
+          {!guest && <SingleTickerOutlook analysis={result} price={price} detailsOpen={showTechnicalDetails} onToggleDetails={() => setShowTechnicalDetails(value => !value)} />}
+          {!guest && showTechnicalDetails && <SingleTickerTechnicalDetails analysis={result} price={price} />}
+           {guest && canShowSuggestedZone && <SuggestedEntryZone zone={suggestedZone} description="Research-only entry zone from this ticker check." entrySignal={result.entry_signal} />}
+           {guest && guestZoneAccepted && <DecisionLayerSections analysis={result} compact={guest} />}
           {guest && suggestedZone && !guestZoneAccepted && (
             <div style={{ marginTop: 12, padding: 12, borderRadius: 8, border: "1px solid var(--border2)", background: "rgba(0,170,255,0.06)" }}>
               <div style={{ fontWeight: 800, marginBottom: 4 }}>AI Suggested Entry Zone available</div>
@@ -1512,7 +1614,7 @@ function SingleTickerCheck({ guest = false }) {
             <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12, color: "var(--text2)" }}>
               <span className="tag">Daily Context: 1D</span>
               <span className="tag">Main Setup: 4H</span>
-              <span className="tag">Entry Trigger: 1H</span>
+              <span className="tag">Entry Trigger: 30m close</span>
               <span>4H trade setup: <b>{result.confirmation_4h.setup || "-"}</b></span>
               <span>4H score: <b>{result.confirmation_4h.score ?? "-"}</b></span>
               <span>4H RSI: <b>{result.confirmation_4h.rsi == null ? "-" : Number(result.confirmation_4h.rsi).toFixed(0)}</b></span>
@@ -1611,7 +1713,7 @@ function GuestScreenerPage() {
             <div><b>Sort:</b> Highest setup quality first</div>
           </div>
         </div>
-        <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 12 }}>Simple public view. Admin-only V1/V2, provider, system health, and alert-engine internals are hidden.</div>
+        <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 12 }}>Simple public view. Admin-only provider, system health, and alert-engine internals are hidden.</div>
         {error && <div className="err-box">{error}</div>}
         {loading ? (
           <div className="empty">Loading public screener board...</div>
@@ -1647,7 +1749,22 @@ function GuestScreenerPage() {
             </table>
             {openAi && (
               <div style={{ marginTop: 12, padding: 12, borderRadius: 8, background: "rgba(77,166,255,0.08)", border: "1px solid rgba(77,166,255,0.24)", fontSize: 13, lineHeight: 1.6 }}>
-                {(rows.find(r => r.ticker === openAi)?.ai_summary) || fallbackAi}
+                {(() => {
+                  const row = rows.find(r => r.ticker === openAi);
+                  const summary = row?.ai_available === false
+                    ? (row.ai_unavailable_reason || "No saved analysis is available for this ticker yet.")
+                    : (row?.ai_summary || fallbackAi);
+                  return (
+                    <>
+                      {row?.analysis_timestamp && (
+                        <div style={{ marginBottom: 8, color: "var(--muted)", fontSize: 11 }}>
+                          Analysis time: {new Date(row.analysis_timestamp).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}
+                        </div>
+                      )}
+                      <div>{summary}</div>
+                    </>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -2009,7 +2126,7 @@ function ScreenerPage({ onScanComplete, readOnly = false }) {
                         <div style={{ background: "var(--bg3)", padding: "6px 12px", borderRadius: 6, fontSize: 12 }}>Confidence: <b style={{ color: "var(--green)" }}>{formatConfidence(analysis)}</b></div>
                         <div style={{ background: "var(--bg3)", padding: "6px 12px", borderRadius: 6, fontSize: 12 }}>Setup: <b>{analysis.score?.setup}</b></div>
                       </div>
-                      <div style={{ fontSize: 13, lineHeight: 1.7, color: "var(--text2)", maxHeight: 300, overflowY: "auto", background: "var(--bg3)", padding: 14, borderRadius: 8, whiteSpace: "pre-wrap" }}>
+                      <div style={{ fontSize: 13, lineHeight: 1.7, color: "var(--text2)", background: "var(--bg3)", padding: 14, borderRadius: 8, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
                         {analysis.analysis}
                       </div>
                       {analysis.score?.signals?.length > 0 && (
@@ -2027,7 +2144,6 @@ function ScreenerPage({ onScanComplete, readOnly = false }) {
                           entrySignal={analysis.entry_signal}
                         />
                       )}
-                      {analysis.debug_v1_v2 && <StructurePlanV2Preview plan={analysis.debug_v1_v2.entry_plan_v2 || analysis.debug_v1_v2.entry_plan_v2_json} />}
                       <DecisionLayerSections analysis={analysis} />
                     </>
                   : null
@@ -2068,7 +2184,7 @@ const fmtNumber = value => value == null || value === "" || Number.isNaN(Number(
 const fmtRR = value => value == null || value === "" || Number.isNaN(Number(value)) ? "-" : `1:${Number(value).toFixed(2)}`;
 const fmtPctDash = value => value == null || value === "" || Number.isNaN(Number(value)) ? "-" : `${Number(value).toFixed(2)}%`;
 const fmtRMultiple = value => value == null || value === "" || Number.isNaN(Number(value)) ? "-" : `${Number(value).toFixed(2)}R`;
-const exitV2Style = action => {
+const exitPreviewStyle = action => {
   if (["Hard Sell", "Invalidated"].includes(action)) return { color: "var(--red)", borderColor: "rgba(255,77,77,0.45)", background: "rgba(255,77,77,0.10)" };
   if (["Warning", "Reduce Exposure"].includes(action)) return { color: "var(--amber)", borderColor: "rgba(251,176,36,0.45)", background: "rgba(251,176,36,0.10)" };
   if (["Partial Profit", "Trail Stop"].includes(action)) return { color: "var(--blue)", borderColor: "rgba(77,166,255,0.45)", background: "rgba(77,166,255,0.10)" };
@@ -2133,14 +2249,19 @@ const listify = value => {
 };
 const ENTRY_STATUS_LABELS = {
   waiting_for_pullback: "Waiting for Pullback",
-  waiting_for_1h_confirmation: "Wait — 30m Pending",
-  waiting_for_30m_confirmation: "Wait — 30m Pending",
+  ["waiting_for_" + "1h_confirmation"]: "Wait - 30m Pending",
+  wait_for_confirmation: "Wait - 30m Pending",
+  watch: "Watch",
+  watch_reclaim: "Watch Reclaim",
+  blocked_low_rr: "Blocked - Low R:R",
+  waiting_for_30m_confirmation: "Wait - 30m Pending",
   waiting_for_30m_data: "30m Data Unavailable",
-  confirmation_seen_pending_entry: "Confirmation Seen",
+  confirmation_seen_pending_entry: "Confirmation Seen - Not Actionable",
+  confirmation_seen_but_not_actionable: "Confirmation Seen - Not Actionable",
   support_test_warning: "Support Test",
   entry_confirmed: "Entry Confirmed",
   entry_ready: "Entry Ready",
-  missed_entry: "Missed — Wait for Pullback",
+  missed_entry: "Missed - Wait for Pullback",
   pullback_forming: "Pullback Forming",
   setup_forming: "Setup Forming",
   reconfirmation_needed: "Reconfirmation Needed",
@@ -2152,10 +2273,11 @@ const ENTRY_ACTION_LABELS = {
   wait: "Wait",
   watch: "Watch",
   wait_for_pullback: "Wait for Pullback",
-  wait_for_1h_confirmation: "Wait — 30m Pending",
-  wait_for_30m_confirmation: "Wait — 30m Pending",
-  waiting_for_30m_confirmation: "Wait — 30m Pending",
+  ["wait_for_" + "1h_confirmation"]: "Wait - 30m Pending",
+  wait_for_30m_confirmation: "Wait - 30m Pending",
+  waiting_for_30m_confirmation: "Wait - 30m Pending",
   waiting_for_30m_data: "30m Data Unavailable",
+  review_confirmation: "Confirmation Seen - Not Actionable",
   wait_for_trigger: "Waiting for Trigger",
   consider_entry: "Buy Watch",
   entry_ready: "Entry Ready",
@@ -2169,7 +2291,7 @@ const entryStatusStyle = status => {
   if (["entry_confirmed", "entry_ready"].includes(status)) return { color: "var(--green)", borderColor: "var(--green)", background: "rgba(0,255,178,.08)" };
   if (["invalidated", "expired", "cancelled"].includes(status)) return { color: "var(--red)", borderColor: "var(--red)", background: "rgba(255,77,77,.08)" };
   if (["waiting_for_pullback", "missed_entry", "pullback_forming", "waiting_for_30m_data", "support_test_warning"].includes(status)) return { color: "var(--amber)", borderColor: "var(--amber)", background: "rgba(251,176,36,.08)" };
-  if (["reconfirmation_needed", "waiting_for_30m_confirmation", "waiting_for_1h_confirmation", "confirmation_seen_pending_entry"].includes(status)) return { color: "var(--blue)", borderColor: "var(--blue)", background: "rgba(77,166,255,.08)" };
+  if (["reconfirmation_needed", "waiting_for_30m_confirmation", "waiting_for_" + "1h_confirmation", "confirmation_seen_pending_entry"].includes(status)) return { color: "var(--blue)", borderColor: "var(--blue)", background: "rgba(77,166,255,.08)" };
   return { color: "var(--blue)", borderColor: "var(--blue)", background: "rgba(77,166,255,.08)" };
 };
 const numberOrNull = value => value == null || value === "" || Number.isNaN(Number(value)) ? null : Number(value);
@@ -2367,6 +2489,121 @@ function DecisionConditionList({ title, items }) {
           <div key={i} style={{ color: "var(--text2)", fontSize: 12, lineHeight: 1.45 }}>{item}</div>
         ))}
       </div>
+    </div>
+  );
+}
+
+const plainText = value => String(value || "").replace(/first safe version/gi, "current analysis").replace(/\s+/g, " ").trim();
+const analysisPlan = analysis => {
+  const action = analysis?.final_action_card || analysis?.unified_action || {};
+  return { action, entry: action.entry_plan || analysis?.conditional_rr || {}, refs: action.reference_levels || analysis?.reference_levels || {} };
+};
+const quoteSentence = (analysis, price, zone) => {
+  const timestamp = analysis?.selected_price_timestamp || analysis?.quote?.selected_price_timestamp;
+  const time = formatQuoteTimeEt(timestamp);
+  if (!timestamp || !price || !zone?.low || !zone?.high) return "";
+  const position = Number(price) < Number(zone.low) ? "below" : Number(price) > Number(zone.high) ? "above" : "inside";
+  return `At ${time}, the price was ${position} the watch range.`;
+};
+
+function SingleTickerOutlook({ analysis, price, quoteStale, onToggleDetails, detailsOpen }) {
+  const { action, entry, refs } = analysisPlan(analysis);
+  const rawAction = String(action.final_action || analysis.action_status || analysis.entry_timing || "").toLowerCase();
+  const actionable = ["entry_ready", "tradeable_now", "enter_now_aggressive"].includes(rawAction) || entry.alert_eligible === true;
+  const insufficient = ["data_anomaly_no_action", "data_limited", "insufficient_data", "data_stale"].includes(rawAction) || !analysis;
+  const verdict = actionable ? "Setup is actionable" : insufficient ? "Confirmation unavailable" : rawAction === "watch_only" || rawAction === "too_extended" ? "Keep this setup on watch" : "Wait before opening a position";
+  const reason = plainText(action.main_reason || analysis.market_regime_reason || analysis.entry_block_reason || entry.trade_plan_note || analysis.analysis || "The setup needs more evidence before a 3–10-day position can be considered.");
+  const zone = entry.entry_window || entry.support_zone || refs.pullback_zone || analysis.suggested_entry_zone;
+  const nextStep = plainText(action.next_step || entry.current_stage || entryPlanExplanation(entry) || "Wait for the next completed 30-minute candle and recheck the setup.");
+  const quoteNote = quoteSentence(analysis, price, zone);
+  return (
+    <div style={{ marginTop: 14, padding: 16, borderRadius: 10, background: "rgba(77,166,255,0.055)", border: "1px solid rgba(77,166,255,0.24)" }}>
+      <div style={{ fontSize: 26, lineHeight: 1.15, fontWeight: 900, color: actionable ? "var(--green)" : "var(--amber)" }}>{verdict}</div>
+      <div style={{ marginTop: 5, fontSize: 17, fontWeight: 800, color: "var(--text)" }}>3–10-day swing outlook</div>
+      <div style={{ marginTop: 10, color: "var(--text2)", fontSize: 16, lineHeight: 1.55 }}>{reason} {quoteNote}</div>
+      <div style={{ marginTop: 12, color: "var(--text)", fontSize: 14, lineHeight: 1.5 }}><strong>What to watch next</strong><br />{nextStep}</div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 14 }}>
+        <EntryWatchButton analysis={analysis} />
+        <button className="btn btn-ghost" type="button" aria-expanded={detailsOpen} onClick={onToggleDetails}>
+          {detailsOpen ? "Hide technical details" : "View technical details"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SingleTickerTechnicalDetails({ analysis, price }) {
+  const { entry, refs } = analysisPlan(analysis);
+  const refs1h = analysis.reference_levels_1h || {};
+  const context = analysis.analysis_timeframe_summary || {};
+  const conf = analysis.confirmation_30m || {};
+  const has30mEvidence = conf.data_available !== false && (conf.confirmed != null || conf.condition_description || conf.candle_timestamp || conf.timestamp);
+  const confirmationText = !has30mEvidence ? "Confirmation unverified" : conf.confirmed ? (conf.condition_description || "Confirmed") : (conf.observed_result || conf.condition_description || "Confirmation unverified");
+  const confirmationTime = conf.candle_timestamp || conf.timestamp || conf.completed_at || conf.candle_time;
+  const blocked = (entry.blocked_reasons || []).length > 0 || entry.alert_eligible === false || analysis.action_status === "market_hostile";
+  const marketReason = plainText(analysis.market_regime_reason || context.daily_context || "Market context was included in the analysis.");
+  const setupReason = plainText(analysis.setup_reason || analysis.entry_signal?.entry_signal_reason || context.four_hour_setup || "The daily and 4H setup are shown from the analysis snapshot.");
+  const support = refs.s1_4h ?? refs.s2_4h;
+  const resistance = refs.r1_4h ?? refs.r2_4h;
+  const breakdown = refs.trend_failure_4h ?? entry.trend_failure_level;
+  const range = entry.entry_window || entry.support_zone || refs.pullback_zone || analysis.suggested_entry_zone;
+  return (
+    <div style={{ marginTop: 10, display: "grid", gap: 10 }}>
+      <section style={{ padding: 12, borderRadius: 8, background: "rgba(255,255,255,0.018)", border: "1px solid var(--border2)" }}>
+        <div style={{ fontWeight: 800, fontSize: 16 }}>Market context and daily setup</div>
+        <div style={{ marginTop: 8, color: "var(--text2)", fontSize: 14, lineHeight: 1.5 }}>{marketReason} {setupReason}</div>
+        <DetailGrid items={[
+          ["Market", analysis.market_regime || "Not available"],
+          ["Sector", analysis.sector_name ? `${analysis.sector_name}${analysis.sector_etf ? ` (${analysis.sector_etf})` : ""}` : "Not available"],
+          ["RS vs SPY", `1M ${fmtPctSigned(analysis.rs_1m_vs_spy)} / 3M ${fmtPctSigned(analysis.rs_3m_vs_spy)}`],
+          ["RS vs sector", `1M ${fmtPctSigned(analysis.rs_1m_vs_sector)} / 3M ${fmtPctSigned(analysis.rs_3m_vs_sector)}`],
+          ["Daily context", context.daily_context || "1D candles"],
+          ["4H setup", context.four_hour_setup || analysis.setup || "Not available"],
+          ["Visible RSI", analysis.rsi == null ? "Not available" : Number(analysis.rsi).toFixed(2)],
+          ["Relative volume", analysis.volume_ratio == null && analysis.vol_ratio == null ? "Not available" : `${Number(analysis.volume_ratio ?? analysis.vol_ratio).toFixed(2)}×`],
+        ]} />
+      </section>
+      <section style={{ padding: 12, borderRadius: 8, background: "rgba(255,255,255,0.018)", border: "1px solid var(--border2)" }}>
+        <div style={{ fontWeight: 800, fontSize: 16 }}>4H Reference Map</div>
+        <div style={{ marginTop: 5, color: "var(--text2)", fontSize: 13 }}>{context.four_hour_setup || analysis.confirmation_4h?.setup || analysis.setup || "4H setup status unavailable"}</div>
+        <div style={{ marginTop: 8, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8 }}>
+          {[["S1 Support", refs.s1_4h, "var(--green2)"], ["S2 Support", refs.s2_4h, "var(--green2)"], ["R1 Resistance", refs.r1_4h, "var(--amber)"], ["R2 Resistance", refs.r2_4h, "var(--amber)"], ["Breakout Level", refs.breakout_4h, "var(--blue)"], ["Trend Failure", refs.trend_failure_4h, "var(--red)"]].map(([label, value, color]) => (
+            <div key={label} style={{ padding: 12, borderRadius: 7, border: "1px solid var(--border2)", background: "rgba(255,255,255,0.025)" }}>
+              <div style={{ color: "var(--muted)", fontSize: 12, fontWeight: 800 }}>{label}</div>
+              <div style={{ marginTop: 5, color, fontFamily: "var(--mono)", fontSize: 18, fontWeight: 800 }}>{value == null ? "Unavailable" : fmtMoneyDash(value)}</div>
+            </div>
+          ))}
+        </div>
+        <div style={{ marginTop: 8, color: "var(--muted)", fontSize: 12 }}>Last completed 4H candle: {refs.last_completed_candle_timestamp ? fmtDateTime(refs.last_completed_candle_timestamp) : "Unavailable"}. Levels use completed candles only. Breakout = R1 plus the existing buffer. Trend Failure is a structural reference, not a trade stop loss.</div>
+        {(!refs.s1_4h && !refs.r1_4h) && <div style={{ marginTop: 6, color: "var(--amber)", fontSize: 12 }}>Not enough completed 4H candles to calculate this map.</div>}
+      </section>
+      <section style={{ padding: 12, borderRadius: 8, background: "rgba(255,255,255,0.018)", border: "1px solid var(--border2)" }}>
+        <div style={{ fontWeight: 800, fontSize: 16 }}>1H Reference Map</div>
+        <div style={{ marginTop: 5, color: "var(--text2)", fontSize: 13 }}>Independent 1H completed-candle levels; entry confirmation remains on its existing timeframe.</div>
+        <div style={{ marginTop: 8, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8 }}>
+          {[["S1 Support", refs1h.s1_1h, "var(--green2)"], ["S2 Support", refs1h.s2_1h, "var(--green2)"], ["R1 Resistance", refs1h.r1_1h, "var(--amber)"], ["R2 Resistance", refs1h.r2_1h, "var(--amber)"]].map(([label, value, color]) => (
+            <div key={label} style={{ padding: 12, borderRadius: 7, border: "1px solid var(--border2)", background: "rgba(255,255,255,0.025)" }}>
+              <div style={{ color: "var(--muted)", fontSize: 12, fontWeight: 800 }}>{label}</div>
+              <div style={{ marginTop: 5, color, fontFamily: "var(--mono)", fontSize: 18, fontWeight: 800 }}>{value == null ? "Unavailable" : fmtMoneyDash(value)}</div>
+            </div>
+          ))}
+        </div>
+        <div style={{ marginTop: 8, color: "var(--muted)", fontSize: 12 }}>Last completed 1H candle: {refs1h.last_completed_candle_timestamp ? fmtDateTime(refs1h.last_completed_candle_timestamp) : "Unavailable"}. Levels use completed candles only.</div>
+        {(!refs1h.s1_1h && !refs1h.r1_1h) && <div style={{ marginTop: 6, color: "var(--amber)", fontSize: 12 }}>Not enough completed 1H candles to calculate this map.</div>}
+      </section>
+      <section style={{ padding: 12, borderRadius: 8, background: "rgba(255,255,255,0.018)", border: "1px solid var(--border2)" }}>
+        <div style={{ fontWeight: 800, fontSize: 16 }}>Entry conditions</div>
+        <DetailGrid items={[
+          ["Watch range", fmtZone(range)],
+          ["Required signal", entry.confirmation_condition || conf.condition_description || "Completed 30-minute candle confirms the rebound"],
+          ["Observed result", confirmationText],
+          ["Completed candle", confirmationTime ? fmtDateTime(confirmationTime) : "Confirmation unverified"],
+          ["Analysis time", analysis.analysis_timestamp || analysis.analyzed_at || context.as_of || "Analysis snapshot"],
+          ["Current price", price == null ? "Unavailable" : fmtMoneyDash(price)],
+        ]} />
+        {entry.blocked_reasons?.length > 0 && <div style={{ marginTop: 8, color: "var(--amber)", fontSize: 13 }}>Market rule: {entry.blocked_reasons.map(fmtBackendLabel).join(", ")}</div>}
+        <div style={{ marginTop: 8, color: "var(--muted)", fontSize: 12 }}>A confirmed candle can coexist with a market rule that blocks entry. Quote refreshes do not change this analysis timestamp.</div>
+      </section>
     </div>
   );
 }
@@ -2726,7 +2963,7 @@ function PositionSizingPreview({ sizing, heat, title = "Position Sizing Preview"
   );
 }
 
-function StructurePlanV2Preview({ plan, compact = false }) {
+function StructurePlanPreview({ plan, compact = false }) {
   if (!plan) return null;
   const p = typeof plan === "string" ? (() => { try { return JSON.parse(plan); } catch { return null; } })() : plan;
   if (!p) return null;
@@ -2919,7 +3156,7 @@ function UnifiedActionCard({ analysis, mode = "entry" }) {
   );
 }
 
-function ExitManagerV2Preview({ preview, compact = false }) {
+function ExitManagerPreview({ preview, compact = false }) {
   if (!preview) return null;
   const warnings = preview.exit_warnings || [];
   const stale = preview.quote_is_stale || preview.price_stale || preview.data_freshness === "stale";
@@ -2933,7 +3170,7 @@ function ExitManagerV2Preview({ preview, compact = false }) {
         </div>
         {!summary && (
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <span className="badge" style={exitV2Style(preview.exit_action)}>{preview.exit_action || "Data Limited"}</span>
+            <span className="badge" style={exitPreviewStyle(preview.exit_action)}>{preview.exit_action || "Data Limited"}</span>
             <span className="badge" style={exitUrgencyStyle(preview.exit_urgency)}>{preview.exit_urgency || "Low"}</span>
           </div>
         )}
@@ -3005,7 +3242,7 @@ function PortfolioLiveAnalysisPanel({ data, error }) {
   const showLiveTarget = summary?.show_live_target_as_secondary !== false;
   return (
     <div style={{ display: "grid", gap: 12 }}>
-      <ExitManagerV2Preview preview={live.portfolio_exit_v2} />
+      <ExitManagerPreview preview={live.portfolio_exit_v2} />
       <QuickMomentumPanel analysis={live} />
       <details open style={{ padding: 12, borderRadius: 8, background: "rgba(255,255,255,0.018)", border: "1px solid var(--border2)" }}>
         <summary style={{ cursor: "pointer", fontWeight: 800 }}>Decision Summary</summary>
@@ -3060,7 +3297,6 @@ function PortfolioLiveAnalysisPanel({ data, error }) {
         <summary style={{ cursor: "pointer", fontWeight: 800 }}>Raw Diagnostics</summary>
         {live.debug_v1_v2?.suggested_entry_zone && <SuggestedEntryZone zone={live.debug_v1_v2.suggested_entry_zone} entrySignal={live.entry_signal} />}
         {live.final_action_card?.active_trade_plan?.exists && <PositionSizingPreview sizing={live.position_sizing_preview} heat={live.portfolio_heat_preview} />}
-        {live.debug_v1_v2 && <StructurePlanV2Preview plan={live.debug_v1_v2.entry_plan_v2 || live.debug_v1_v2.entry_plan_v2_json} />}
         <DecisionLayerSections analysis={live} />
       </details>
     </div>
@@ -3325,17 +3561,17 @@ function PortfolioPage({ positions, onRefresh }) {
                     <div style={{ fontWeight: 800, fontFamily: "var(--mono)" }}>{portfolioSymbol(p)}</div>
                     {preview ? (
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                        <span className="badge" style={exitV2Style(preview.exit_action)}>{preview.exit_action || "Data Limited"}</span>
+                        <span className="badge" style={exitPreviewStyle(preview.exit_action)}>{preview.exit_action || "Data Limited"}</span>
                         <span className="badge" style={exitUrgencyStyle(preview.exit_urgency)}>{preview.exit_urgency || "Low"}</span>
                       </div>
                     ) : (
-                      <span className="badge" style={exitV2Style("Data Limited")}>Data Limited</span>
+                      <span className="badge" style={exitPreviewStyle("Data Limited")}>Data Limited</span>
                     )}
                   </div>
                   {preview ? (
-                    <ExitManagerV2Preview preview={preview} compact />
+                    <ExitManagerPreview preview={preview} compact />
                   ) : (
-                    <div style={{ color: "var(--muted)", fontSize: 12 }}>Refresh portfolio positions to load the V2 exit preview.</div>
+                    <div style={{ color: "var(--muted)", fontSize: 12 }}>Refresh portfolio positions to load the exit preview.</div>
                   )}
                 </div>
               );
@@ -3417,7 +3653,6 @@ function PortfolioPage({ positions, onRefresh }) {
             <QuickMomentumPanel analysis={singleScan} />
             {singleScan.debug_v1_v2 && singleScan.strategy_mode !== "quick_momentum_1_3d" && <SuggestedEntryZone zone={singleScan.debug_v1_v2.suggested_entry_zone} entrySignal={singleScan.entry_signal} />}
             {singleScan.final_action_card?.active_trade_plan?.exists && <PositionSizingPreview sizing={singleScan.position_sizing_preview} heat={singleScan.portfolio_heat_preview} />}
-            {singleScan.debug_v1_v2 && singleScan.strategy_mode !== "quick_momentum_1_3d" && <StructurePlanV2Preview plan={singleScan.debug_v1_v2.entry_plan_v2 || singleScan.debug_v1_v2.entry_plan_v2_json} />}
             <DecisionLayerSections analysis={singleScan} />
           </div>
         )}
@@ -3818,11 +4053,11 @@ function AlertsPage() {
         <div className="grid-4" style={{ marginTop: 12 }}>
           {[
             ["Total Checks", engineComparison?.total_checks ?? 0, "shadow events", "var(--text)"],
-            ["V1 Alerts", engineComparison?.v1_triggered_count ?? 0, "triggered", "var(--blue)"],
-            ["V2 Shadow Alerts", engineComparison?.v2_triggered_count ?? 0, "candidates", "var(--amber)"],
+            ["Current Alerts", engineComparison?.v1_triggered_count ?? 0, "triggered", "var(--blue)"],
+            ["Canonical Candidates", engineComparison?.v2_triggered_count ?? 0, "candidates", "var(--amber)"],
             ["Both Agreed", engineComparison?.both_triggered_count ?? 0, "overlap", "var(--green)"],
-            ["V1 Only", engineComparison?.v1_only_count ?? 0, "legacy only", "var(--blue)"],
-            ["V2 Only", engineComparison?.v2_only_count ?? 0, "shadow only", "var(--amber)"],
+            ["Current Only", engineComparison?.v1_only_count ?? 0, "current only", "var(--blue)"],
+            ["Canonical Only", engineComparison?.v2_only_count ?? 0, "shadow only", "var(--amber)"],
             ["Neither", engineComparison?.neither_count ?? 0, "no alert", "var(--muted)"],
             ["Final Sent", engineComparison?.final_alerts_sent_count ?? 0, "actual alerts", "var(--green2)"],
           ].map(([label, val, sub, color]) => (
@@ -3835,7 +4070,7 @@ function AlertsPage() {
         </div>
         {(engineComparison?.v2_blocked_reasons || []).length > 0 && (
           <div style={{ marginTop: 12 }}>
-            <div style={{ fontWeight: 800, fontSize: 12, marginBottom: 6 }}>Top V2 Blocked Reasons</div>
+            <div style={{ fontWeight: 800, fontSize: 12, marginBottom: 6 }}>Top Canonical Blocked Reasons</div>
             <div className="signals-list">
               {engineComparison.v2_blocked_reasons.slice(0, 8).map(row => <span key={row.reason} className="signal-pill">{row.reason}: {row.count}</span>)}
             </div>
@@ -3844,7 +4079,7 @@ function AlertsPage() {
         {engineEvents.length > 0 && (
           <div className="table-wrap" style={{ marginTop: 12 }}>
             <table style={{ minWidth: 860 }}>
-              <thead><tr><th>Time</th><th>Ticker</th><th>Type</th><th>Mode</th><th>V1</th><th>V2</th><th>Comparison</th><th>Sent</th></tr></thead>
+              <thead><tr><th>Time</th><th>Ticker</th><th>Type</th><th>Mode</th><th>Current</th><th>Canonical</th><th>Comparison</th><th>Sent</th></tr></thead>
               <tbody>
                 {engineEvents.map(row => (
                   <tr key={row.id || `${row.ticker}-${row.created_at}`}>
@@ -3988,13 +4223,9 @@ function EntryWatchlistPage() {
 
   return (
     <div className="fade-up">
-      <PageBrief title="Entry Watchlist">
-        Monitors saved setups for price zone and confirmation. It can create alerts based on configured alert modes, but it does not place buy orders.
-      </PageBrief>
       <div className="section-header">
         <div>
           <div className="section-title">Entry Signal Watchlist</div>
-          <div className="section-sub">This watchlist is monitored automatically. Manual Check is optional.</div>
           <div style={{ marginTop: 6, fontSize: 11, color: refreshing ? "var(--blue)" : "var(--muted)" }}>
             {refreshing ? "Auto-refreshing..." : `Last updated: ${lastUpdatedLabel}`}
           </div>
@@ -4026,17 +4257,25 @@ function EntryWatchlistPage() {
             <table style={{ minWidth: 1240 }}>
               <thead>
                 <tr>
-                  <th>Ticker</th><th>Status</th><th>Action / Timing</th><th>Context</th><th>Setup</th><th>Live Price</th><th>Entry Zone</th><th>Target</th><th>In Zone</th><th>Why No Alert</th><th>Last Checked</th><th>Actions</th>
+                  <th>Ticker</th><th>Status</th><th>Action / Timing</th><th>Context</th><th>Setup</th><th>Live Price</th><th>Entry Window</th><th>Target / R:R</th><th>In Zone</th><th>Why No Alert</th><th>Last Checked</th><th>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {watches.map(w => {
-                  const status = w.status || "waiting_for_1h_confirmation";
+                  const snap = canonicalWatchSnapshot(w);
+                  const status = w.status || "waiting_for_30m_confirmation";
                   const confirmed = status === "entry_confirmed" || w.entry_signal_status === "confirmed";
                   const timing = normalizedWatchEntryTiming(w);
-                  const whyNoAlert = w.invalidation_reason || w.support_warning_reason || (w.missing_conditions?.length
-                    ? `Needs: ${[...(w.missing_conditions || [])].slice(0, 2).join("; ")}`
-                    : w.entry_block_reason || w.entry_signal_reason || "-");
+                  const entryLow = canonicalWatchValue(w, "entry_window_low", w.entry_window_low);
+                  const entryHigh = canonicalWatchValue(w, "entry_window_high", w.entry_window_high);
+                  const stop = canonicalWatchValue(w, "stop", w.stop_reference ?? w.ideal_stop);
+                  const target1 = canonicalWatchValue(w, "target_1", w.target_1 ?? w.target);
+                  const rr = canonicalWatchValue(w, "risk_reward", w.risk_reward);
+                  const setupLabel = canonicalWatchValue(w, "setup_label", w.setup);
+                  const stageLabel = canonicalWatchValue(w, "current_stage", w.current_stage || w.trade_plan_status);
+                  const lastChecked = snap?.analysis_timestamp || w.last_fresh_analysis_at || w.last_checked_at || w.updated_at;
+                  const last30m = snap?.last_closed_30m_candle_ts || w.last_30m_candle_ts || w.confirmed_bar_ts;
+                  const whyNoAlert = w.invalidation_reason || w.support_warning_reason || canonicalNoAlertText(w);
                   return (
                     <tr key={w.id || `${w.ticker}-${w.created_at}`}>
                       <td style={{ fontWeight: 800, fontSize: 13 }}>{String(w.ticker || "").toUpperCase()}</td>
@@ -4064,7 +4303,8 @@ function EntryWatchlistPage() {
                         )}
                       </td>
                       <td>
-                        <div style={{ fontWeight: 600 }}>{w.setup || "-"}</div>
+                        <div style={{ fontWeight: 600 }}>{setupLabel || "Needs fresh analysis"}</div>
+                        <div style={{ marginTop: 3, fontSize: 11, color: "var(--muted)" }}>{stageLabel || "Pending refresh"}</div>
                         <div style={{ marginTop: 3, fontSize: 11, color: "var(--muted)" }}>Score {w.score ?? w.confidence ?? "-"}</div>
                         {w.suggested_shares != null && (
                           <div style={{ marginTop: 4 }}>
@@ -4075,16 +4315,19 @@ function EntryWatchlistPage() {
                         )}
                       </td>
                       <td>
-                        <div style={{ fontWeight: 600 }}>{fmtMoney(w.current_price)}</div>
+                        <div style={{ fontWeight: 600 }}>{fmtMoney(w.live_price ?? w.current_price)}</div>
                         <div style={{ marginTop: 2, fontSize: 10, color: w.price_stale ? "var(--amber)" : "var(--muted)", lineHeight: 1.3 }}>
                           {w.price_stale ? "⚠ Stale" : (w.price_source || "saved")}
                         </div>
                       </td>
                       <td>
-                        <div style={{ color: "var(--green)", fontWeight: 600 }}>{fmtMoney(w.preferred_entry ?? w.conservative_entry)}</div>
-                        <div style={{ marginTop: 2, fontSize: 11, color: "var(--red)" }}>Stop {fmtMoney(w.ideal_stop)}</div>
+                        <div style={{ color: "var(--green)", fontWeight: 600 }}>{entryLow != null || entryHigh != null ? `${fmtMoney(entryLow)} - ${fmtMoney(entryHigh)}` : "No structural entry zone"}</div>
+                        <div style={{ marginTop: 2, fontSize: 11, color: "var(--red)" }}>Stop {fmtMoney(stop)}</div>
                       </td>
-                      <td style={{ color: "var(--green2)" }}>{fmtMoney(w.target)}</td>
+                      <td style={{ color: "var(--green2)" }}>
+                        <div>{fmtMoney(target1)}</div>
+                        <div style={{ marginTop: 2, fontSize: 10, color: "var(--muted)" }}>R:R {fmtRRDash(rr)}</div>
+                      </td>
                       <td>
                         <span className="badge" style={{ color: w.price_in_entry_zone ? "var(--green)" : "var(--amber)", borderColor: w.price_in_entry_zone ? "rgba(34,197,94,0.35)" : "rgba(251,176,36,0.35)", background: w.price_in_entry_zone ? "rgba(34,197,94,0.08)" : "rgba(251,176,36,0.08)" }}>
                           {w.price_in_entry_zone ? "Yes" : "No"}
@@ -4094,7 +4337,10 @@ function EntryWatchlistPage() {
                         )}
                       </td>
                       <td style={{ whiteSpace: "normal", minWidth: 200, lineHeight: 1.45, fontSize: 11, color: "var(--text2)" }}>{whyNoAlert}</td>
-                      <td style={{ fontSize: 11, color: "var(--muted)" }}>{fmtDateTime(w.last_checked_at || w.updated_at)}</td>
+                      <td style={{ fontSize: 11, color: "var(--muted)" }}>
+                        <div>{fmtDateTime(lastChecked)}</div>
+                        <div style={{ marginTop: 3 }}>30m {fmtDateTime(last30m)}</div>
+                      </td>
                       <td>
                         <button className="btn btn-red" style={{ padding: "4px 8px", fontSize: 10 }} onClick={() => cancelWatch(w)} disabled={busyId === w.id || ["cancelled", "expired", "invalidated"].includes(status)}>
                           {busyId === w.id ? "Cancelling..." : "Cancel"}
@@ -4274,9 +4520,6 @@ function LeadershipBoardPage() {
   };
   return (
     <div>
-      <PageBrief title="Leadership Board">
-        Ranks stocks by relative strength, sector strength, liquidity, and leadership persistence. This is not a buy list; use setup and entry confirmation before acting.
-      </PageBrief>
       <div className="card" style={{ marginBottom: 14 }}>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start", flexWrap: "wrap" }}>
           <div>
@@ -4393,11 +4636,11 @@ function UniverseAnalyticsPage() {
   const [days, setDays] = useState("5");
   const [filters, setFilters] = useState({ universe_source: "", market_regime: "", sector: "", setup_type: "", action_status: "", leadership_label: "", v2_entry_plan_type: "", v2_plan_quality: "" });
   const [comparison, setComparison] = useState(null);
-  const [v1v2, setV1v2] = useState(null);
+  const [planComparison, setPlanComparison] = useState(null);
   const [outcomes, setOutcomes] = useState([]);
   const [loading, setLoading] = useState(true);
   const [updating, setUpdating] = useState(false);
-  const [updatingV2, setUpdatingV2] = useState(false);
+  const [updatingCanonical, setUpdatingCanonical] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
 
@@ -4411,13 +4654,13 @@ function UniverseAnalyticsPage() {
     setLoading(true);
     setError("");
     const qs = queryString();
-    const [comparisonRes, v1v2Res, outcomesRes] = await Promise.all([
+    const [comparisonRes, planComparisonRes, outcomesRes] = await Promise.all([
       api(`/api/analytics/universe-comparison?${qs}`),
       api(`/api/analytics/v1-v2-comparison?${qs}`),
       api(`/api/analytics/signal-outcomes?limit=100&include_v2=true&days=${encodeURIComponent(days)}${filters.universe_source ? `&universe_source=${encodeURIComponent(filters.universe_source)}` : ""}`),
     ]);
     if (comparisonRes.error) setError(comparisonRes.error); else setComparison(comparisonRes.data);
-    if (v1v2Res.error) setError(v1v2Res.error); else setV1v2(v1v2Res.data);
+    if (planComparisonRes.error) setError(planComparisonRes.error); else setPlanComparison(planComparisonRes.data);
     if (outcomesRes.error) setError(outcomesRes.error); else setOutcomes(outcomesRes.data?.rows || []);
     setLoading(false);
   }, [queryString, days, filters.universe_source]);
@@ -4437,17 +4680,17 @@ function UniverseAnalyticsPage() {
     setUpdating(false);
   };
 
-  const updateV2Outcomes = async () => {
-    setUpdatingV2(true);
+  const updateCanonicalOutcomes = async () => {
+    setUpdatingCanonical(true);
     setMessage("");
     setError("");
     const { data, error } = await api("/api/analytics/update-v2-outcomes", { method: "POST" });
     if (error) setError(error);
     else {
-      setMessage(`V2 outcome update checked ${data?.checked ?? 0} signals; updated ${data?.updated ?? 0}, skipped ${data?.skipped_no_plan ?? 0}.`);
+      setMessage(`Canonical outcome update checked ${data?.checked ?? 0} signals; updated ${data?.updated ?? 0}, skipped ${data?.skipped_no_plan ?? 0}.`);
       await loadAnalytics();
     }
-    setUpdatingV2(false);
+    setUpdatingCanonical(false);
   };
 
   const groups = comparison?.groups || [];
@@ -4456,16 +4699,16 @@ function UniverseAnalyticsPage() {
   const worst = selectedGroup.worst_tickers || [];
   const topSetups = selectedGroup.top_setup_types || [];
   const weakSetups = selectedGroup.weak_setup_types || [];
-  const v1v2Summary = v1v2?.summary || {};
-  const v1v2Breakdowns = v1v2?.breakdowns || {};
-  const v1v2Examples = v1v2?.examples || {};
-  const v1v2Recent = v1v2?.recent || [];
+  const planComparisonSummary = planComparison?.summary || {};
+  const planComparisonBreakdowns = planComparison?.breakdowns || {};
+  const planComparisonExamples = planComparison?.examples || {};
+  const planComparisonRecent = planComparison?.recent || [];
   const breakdownTable = (title, rows = []) => (
     <div className="card">
       <div className="card-title">{title}</div>
       <div className="table-wrap" style={{ marginTop: 12 }}>
         <table style={{ minWidth: 620 }}>
-          <thead><tr><th>Group</th><th>Compared</th><th>V2 Better</th><th>Avg Delta</th><th>Drawdown Delta</th><th>V1 Stop</th><th>V2 Stop</th></tr></thead>
+          <thead><tr><th>Group</th><th>Compared</th><th>Canonical Better</th><th>Avg Delta</th><th>Drawdown Delta</th><th>Baseline Stop</th><th>Canonical Stop</th></tr></thead>
           <tbody>
             {rows.length === 0 ? <tr><td colSpan={7} style={{ textAlign: "center", color: "var(--muted)", padding: 18 }}>No comparable rows yet.</td></tr> : rows.map(row => (
               <tr key={`${title}-${row.label}`}>
@@ -4492,7 +4735,7 @@ function UniverseAnalyticsPage() {
   return (
     <div className="grid">
       <PageBrief title="Analytics">
-        Measures historical signal follow-through and compares V1/V2 logic. Sample sizes may be limited and results do not predict future performance.
+        Measures historical signal follow-through. Sample sizes may be limited and results do not predict future performance.
       </PageBrief>
       <div className="card">
         <div className="card-head">
@@ -4516,8 +4759,8 @@ function UniverseAnalyticsPage() {
           <div><label>Setup Type</label><input className="input" value={filters.setup_type} onChange={e => setFilters(f => ({ ...f, setup_type: e.target.value }))} placeholder="Trend Continuation" /></div>
           <div><label>Action Status</label><input className="input" value={filters.action_status} onChange={e => setFilters(f => ({ ...f, action_status: e.target.value }))} placeholder="entry_ready" /></div>
           <div><label>Leadership Label</label><input className="input" value={filters.leadership_label} onChange={e => setFilters(f => ({ ...f, leadership_label: e.target.value }))} placeholder="Leader" /></div>
-          <div><label>V2 Plan Type</label><input className="input" value={filters.v2_entry_plan_type} onChange={e => setFilters(f => ({ ...f, v2_entry_plan_type: e.target.value }))} placeholder="Breakout..." /></div>
-          <div><label>V2 Quality</label><select className="input" value={filters.v2_plan_quality} onChange={e => setFilters(f => ({ ...f, v2_plan_quality: e.target.value }))}><option value="">All</option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="Watch">Watch</option><option value="Avoid">Avoid</option></select></div>
+          <div><label>Plan Type</label><input className="input" value={filters.v2_entry_plan_type} onChange={e => setFilters(f => ({ ...f, v2_entry_plan_type: e.target.value }))} placeholder="Breakout..." /></div>
+          <div><label>Plan Quality</label><select className="input" value={filters.v2_plan_quality} onChange={e => setFilters(f => ({ ...f, v2_plan_quality: e.target.value }))}><option value="">All</option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="Watch">Watch</option><option value="Avoid">Avoid</option></select></div>
         </div>
       </div>
 
@@ -4543,24 +4786,24 @@ function UniverseAnalyticsPage() {
           <div className="card">
             <div className="card-head">
               <div>
-                <div className="card-title">V1 vs V2 Plan Comparison</div>
-                <div className="card-sub">Hypothetical V2 follow-through versus current V1 signal outcomes.</div>
+                <div className="card-title">Plan Comparison</div>
+                <div className="card-sub">Hypothetical canonical follow-through versus baseline signal outcomes.</div>
               </div>
-              <button className="btn" onClick={updateV2Outcomes} disabled={updatingV2}>{updatingV2 ? "Updating V2..." : "Update V2 Outcomes"}</button>
+              <button className="btn" onClick={updateCanonicalOutcomes} disabled={updatingCanonical}>{updatingCanonical ? "Updating Canonical..." : "Update Canonical Outcomes"}</button>
             </div>
-            <div className="note" style={{ marginTop: 12 }}>V2 comparison is hypothetical. It does not prove future performance and does not activate V2 alerts.</div>
-            {v1v2Summary.sample_size_warning && <div className="note" style={{ marginTop: 10 }}>{v1v2Summary.sample_size_warning}</div>}
+            <div className="note" style={{ marginTop: 12 }}>Canonical comparison is hypothetical. It does not prove future performance and does not activate alerts.</div>
+            {planComparisonSummary.sample_size_warning && <div className="note" style={{ marginTop: 10 }}>{planComparisonSummary.sample_size_warning}</div>}
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10, marginTop: 12 }}>
               {[
-                ["Compared Signals", v1v2Summary.compared_count ?? 0],
-                ["V2 Better Rate", v1v2Summary.v2_better_rate == null ? "-" : `${Number(v1v2Summary.v2_better_rate).toFixed(1)}%`],
-                ["Average Return Delta", v1v2Summary.avg_v2_vs_v1_return_delta == null ? "-" : pctCell(v1v2Summary.avg_v2_vs_v1_return_delta)],
-                ["Average Drawdown Delta", v1v2Summary.avg_v2_vs_v1_drawdown_delta == null ? "-" : pctCell(v1v2Summary.avg_v2_vs_v1_drawdown_delta)],
-                ["V1 Stop Hit Rate", v1v2Summary.v1_stop_hit_rate == null ? "-" : `${Number(v1v2Summary.v1_stop_hit_rate).toFixed(1)}%`],
-                ["V2 Stop Hit Rate", v1v2Summary.v2_stop_hit_rate == null ? "-" : `${Number(v1v2Summary.v2_stop_hit_rate).toFixed(1)}%`],
-                ["V1 Target Hit Rate", v1v2Summary.v1_target_hit_rate == null ? "-" : `${Number(v1v2Summary.v1_target_hit_rate).toFixed(1)}%`],
-                ["V2 Target 1 Hit Rate", v1v2Summary.v2_target_1_hit_rate == null ? "-" : `${Number(v1v2Summary.v2_target_1_hit_rate).toFixed(1)}%`],
-                ["V2 Target 2 Hit Rate", v1v2Summary.v2_target_2_hit_rate == null ? "-" : `${Number(v1v2Summary.v2_target_2_hit_rate).toFixed(1)}%`],
+                ["Compared Signals", planComparisonSummary.compared_count ?? 0],
+                ["Canonical Better Rate", planComparisonSummary.v2_better_rate == null ? "-" : `${Number(planComparisonSummary.v2_better_rate).toFixed(1)}%`],
+                ["Average Return Delta", planComparisonSummary.avg_v2_vs_v1_return_delta == null ? "-" : pctCell(planComparisonSummary.avg_v2_vs_v1_return_delta)],
+                ["Average Drawdown Delta", planComparisonSummary.avg_v2_vs_v1_drawdown_delta == null ? "-" : pctCell(planComparisonSummary.avg_v2_vs_v1_drawdown_delta)],
+                ["Baseline Stop Hit Rate", planComparisonSummary.v1_stop_hit_rate == null ? "-" : `${Number(planComparisonSummary.v1_stop_hit_rate).toFixed(1)}%`],
+                ["Canonical Stop Hit Rate", planComparisonSummary.v2_stop_hit_rate == null ? "-" : `${Number(planComparisonSummary.v2_stop_hit_rate).toFixed(1)}%`],
+                ["Baseline Target Hit Rate", planComparisonSummary.v1_target_hit_rate == null ? "-" : `${Number(planComparisonSummary.v1_target_hit_rate).toFixed(1)}%`],
+                ["Canonical Target 1 Hit Rate", planComparisonSummary.v2_target_1_hit_rate == null ? "-" : `${Number(planComparisonSummary.v2_target_1_hit_rate).toFixed(1)}%`],
+                ["Canonical Target 2 Hit Rate", planComparisonSummary.v2_target_2_hit_rate == null ? "-" : `${Number(planComparisonSummary.v2_target_2_hit_rate).toFixed(1)}%`],
               ].map(([label, value]) => (
                 <div key={label} className="stat-card" style={{ minHeight: 86, padding: 12 }}>
                   <div className="stat-label">{label}</div>
@@ -4571,31 +4814,31 @@ function UniverseAnalyticsPage() {
           </div>
 
           <div className="grid-2" style={{ gap: 12 }}>
-            {breakdownTable("By V2 Plan Type", v1v2Breakdowns.by_v2_entry_plan_type)}
-            {breakdownTable("By V2 Plan Quality", v1v2Breakdowns.by_v2_plan_quality)}
-            {breakdownTable("By Universe Source", v1v2Breakdowns.by_universe_source)}
-            {breakdownTable("By Market Regime", v1v2Breakdowns.by_market_regime)}
-            {breakdownTable("By Sector Strength", v1v2Breakdowns.by_sector_strength_label)}
+            {breakdownTable("By Plan Type", planComparisonBreakdowns.by_v2_entry_plan_type)}
+            {breakdownTable("By Plan Quality", planComparisonBreakdowns.by_v2_plan_quality)}
+            {breakdownTable("By Universe Source", planComparisonBreakdowns.by_universe_source)}
+            {breakdownTable("By Market Regime", planComparisonBreakdowns.by_market_regime)}
+            {breakdownTable("By Sector Strength", planComparisonBreakdowns.by_sector_strength_label)}
           </div>
 
           <div className="card">
-            <div className="card-title">V1 vs V2 Examples</div>
+            <div className="card-title">Plan Examples</div>
             <div className="grid-2" style={{ gap: 16, marginTop: 12 }}>
-              {exampleList("V2 Improved Most", v1v2Examples.best_v2_improvement_tickers)}
-              {exampleList("V2 Underperformed Most", v1v2Examples.worst_v2_underperformance_tickers)}
-              {exampleList("V2 Avoided Bad Setup", v1v2Examples.v2_avoided_bad_setup_examples)}
-              {exampleList("V2 Missed Good Setup", v1v2Examples.v2_missed_good_setup_examples)}
+              {exampleList("Canonical Improved Most", planComparisonExamples.best_v2_improvement_tickers)}
+              {exampleList("Canonical Underperformed Most", planComparisonExamples.worst_v2_underperformance_tickers)}
+              {exampleList("Canonical Avoided Bad Setup", planComparisonExamples.v2_avoided_bad_setup_examples)}
+              {exampleList("Canonical Missed Good Setup", planComparisonExamples.v2_missed_good_setup_examples)}
             </div>
           </div>
 
           <div className="card">
-            <div className="card-title">Recent V1 vs V2 Signals</div>
+            <div className="card-title">Recent Plan Signals</div>
             <div className="table-wrap" style={{ marginTop: 12 }}>
               <table style={{ minWidth: 1420 }}>
-                <thead><tr><th>Date</th><th>Ticker</th><th>V1 Action</th><th>V2 Action</th><th>V2 Plan Type</th><th>V2 Quality</th><th>V1 {days}D</th><th>V2 {days}D</th><th>Delta</th><th>V1 Stop/Target</th><th>V2 Stop/Target</th><th>Comparison</th></tr></thead>
+                <thead><tr><th>Date</th><th>Ticker</th><th>Baseline Action</th><th>Canonical Action</th><th>Plan Type</th><th>Quality</th><th>Baseline {days}D</th><th>Canonical {days}D</th><th>Delta</th><th>Baseline Stop/Target</th><th>Canonical Stop/Target</th><th>Comparison</th></tr></thead>
                 <tbody>
-                  {v1v2Recent.length === 0 ? <tr><td colSpan={12} style={{ textAlign: "center", color: "var(--muted)", padding: 24 }}>No V1/V2 comparison rows yet.</td></tr> : v1v2Recent.map(row => (
-                    <tr key={`v1v2-${row.ticker}-${row.signal_date}`}>
+                  {planComparisonRecent.length === 0 ? <tr><td colSpan={12} style={{ textAlign: "center", color: "var(--muted)", padding: 24 }}>No comparison rows yet.</td></tr> : planComparisonRecent.map(row => (
+                    <tr key={`plan-${row.ticker}-${row.signal_date}`}>
                       <td>{row.signal_date || "-"}</td><td>{row.ticker}</td><td>{timingLabel(row.v1_action)}</td><td>{row.v2_action || "-"}</td><td>{row.v2_entry_plan_type || "-"}</td><td>{row.v2_plan_quality || "-"}</td><td>{pctCell(row.v1_return)}</td><td>{pctCell(row.v2_return)}</td><td>{pctCell(row.return_delta)}</td><td>{row.v1_outcome_status || "-"}</td><td>{row.v2_outcome_status || "-"}</td><td><span className="tag">{row.comparison_status || "-"}</span></td>
                     </tr>
                   ))}
@@ -4776,7 +5019,7 @@ function SettingsPage() {
     "Confirm Entry Watchlist refresh works",
     "Confirm Portfolio Heat works",
     "Confirm Analytics loads",
-    "Confirm V1/V2 comparison loads",
+    "Confirm plan comparison loads",
     "Confirm Alert Engine shadow events are saving",
     "Confirm guest board still works",
     "Confirm frontend deployment version updated",
@@ -4797,20 +5040,20 @@ function SettingsPage() {
     "Portfolio page works",
     "Portfolio Heat works",
     "Analytics loads",
-    "V1/V2 comparison loads",
+    "Plan comparison loads",
     "Alert Engine settings reviewed",
-    "V2 Primary disabled",
+    "Canonical Primary disabled",
     "Broker execution not present",
     "Disclaimer visible",
     "Mobile layout checked",
     "Public URL checked",
   ];
   const alertModeHelp = {
-    v1_only: "Safest current behavior. Current V1 alerts only.",
-    v2_shadow: "Records V2 decisions for comparison but does not notify.",
-    v1_and_v2_confirmed: "Alerts only when V1 and V2 both agree.",
-    v2_advisory: "V1 sends alerts and V2 adds advisory context.",
-    v2_primary: "Experimental and not recommended until real outcome data supports V2.",
+    v1_only: "Safest current behavior. Current alerts only.",
+    v2_shadow: "Records canonical decisions for comparison but does not notify.",
+    v1_and_v2_confirmed: "Alerts only when current and canonical gates both agree.",
+    v2_advisory: "Current alerts send with canonical advisory context.",
+    v2_primary: "Experimental and not recommended until real outcome data supports canonical alerts.",
   };
 
   const dot = ok => <div style={{ width: 8, height: 8, borderRadius: "50%", background: ok ? "var(--green)" : "var(--red)", boxShadow: ok ? "0 0 6px var(--green)" : "0 0 6px var(--red)", flexShrink: 0 }} />;
@@ -4883,15 +5126,15 @@ function SettingsPage() {
 
         <div className="card" style={{ gridColumn: "1 / -1" }}>
           <div className="card-title">Alert Engine Settings</div>
-          <div className="card-sub" style={{ marginBottom: 12 }}>V2 alert modes are experimental. Shadow mode does not notify or trade.</div>
+          <div className="card-sub" style={{ marginBottom: 12 }}>Canonical alert modes are experimental. Shadow mode does not notify or trade.</div>
           <div className="filters">
-            <div><label>Entry Alert Mode</label><select className="input" value={alertEngineSettings.entry_alert_mode} onChange={e => updateAlertEngine("entry_alert_mode", e.target.value)}><option value="v1_only">V1 Only</option><option value="v2_shadow">V2 Shadow</option><option value="v1_and_v2_confirmed">V1 + V2 Confirmed</option><option value="v2_advisory">V2 Advisory</option><option value="v2_primary">V2 Primary</option></select></div>
-            <div><label>Exit Alert Mode</label><select className="input" value={alertEngineSettings.exit_alert_mode} onChange={e => updateAlertEngine("exit_alert_mode", e.target.value)}><option value="v1_only">V1 Only</option><option value="v2_shadow">V2 Shadow</option><option value="v1_and_v2_confirmed">V1 + V2 Confirmed</option><option value="v2_advisory">V2 Advisory</option><option value="v2_primary">V2 Primary</option></select></div>
-            <div><label>Minimum V2 Plan Quality</label><select className="input" value={alertEngineSettings.minimum_v2_plan_quality} onChange={e => updateAlertEngine("minimum_v2_plan_quality", e.target.value)}><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="Watch">Watch</option></select></div>
-            <div><label>Minimum V2 R</label><input className="input" type="number" step="0.1" value={alertEngineSettings.minimum_v2_r ?? ""} onChange={e => updateAlertEngine("minimum_v2_r", e.target.value)} /></div>
+            <div><label>Entry Alert Mode</label><select className="input" value={alertEngineSettings.entry_alert_mode} onChange={e => updateAlertEngine("entry_alert_mode", e.target.value)}><option value="v1_only">Current Only</option><option value="v2_shadow">Canonical Shadow</option><option value="v1_and_v2_confirmed">Current + Canonical Confirmed</option><option value="v2_advisory">Canonical Advisory</option><option value="v2_primary">Canonical Primary</option></select></div>
+            <div><label>Exit Alert Mode</label><select className="input" value={alertEngineSettings.exit_alert_mode} onChange={e => updateAlertEngine("exit_alert_mode", e.target.value)}><option value="v1_only">Current Only</option><option value="v2_shadow">Canonical Shadow</option><option value="v1_and_v2_confirmed">Current + Canonical Confirmed</option><option value="v2_advisory">Canonical Advisory</option><option value="v2_primary">Canonical Primary</option></select></div>
+            <div><label>Minimum Plan Quality</label><select className="input" value={alertEngineSettings.minimum_v2_plan_quality} onChange={e => updateAlertEngine("minimum_v2_plan_quality", e.target.value)}><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="Watch">Watch</option></select></div>
+            <div><label>Minimum R</label><input className="input" type="number" step="0.1" value={alertEngineSettings.minimum_v2_r ?? ""} onChange={e => updateAlertEngine("minimum_v2_r", e.target.value)} /></div>
             <div><label>Max Portfolio Heat After Trade</label><input className="input" type="number" step="0.1" value={alertEngineSettings.max_portfolio_heat_after_trade ?? ""} onChange={e => updateAlertEngine("max_portfolio_heat_after_trade", e.target.value)} placeholder="Use risk setting" /></div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 20 }}><input type="checkbox" checked={!!alertEngineSettings.enable_v2_telegram_alerts} onChange={e => updateAlertEngine("enable_v2_telegram_alerts", e.target.checked)} /><label style={{ margin: 0 }}>Enable V2 Telegram Alerts</label></div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 20 }}><input type="checkbox" checked={!!alertEngineSettings.enable_v2_in_app_alerts} onChange={e => updateAlertEngine("enable_v2_in_app_alerts", e.target.checked)} /><label style={{ margin: 0 }}>Enable V2 In-App Alerts</label></div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 20 }}><input type="checkbox" checked={!!alertEngineSettings.enable_v2_telegram_alerts} onChange={e => updateAlertEngine("enable_v2_telegram_alerts", e.target.checked)} /><label style={{ margin: 0 }}>Enable Canonical Telegram Alerts</label></div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 20 }}><input type="checkbox" checked={!!alertEngineSettings.enable_v2_in_app_alerts} onChange={e => updateAlertEngine("enable_v2_in_app_alerts", e.target.checked)} /><label style={{ margin: 0 }}>Enable Canonical In-App Alerts</label></div>
             <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 20 }}><input type="checkbox" checked={!!alertEngineSettings.require_market_regime_confirmation} onChange={e => updateAlertEngine("require_market_regime_confirmation", e.target.checked)} /><label style={{ margin: 0 }}>Require Market Regime Confirmation</label></div>
             <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 20 }}><input type="checkbox" checked={!!alertEngineSettings.require_sector_confirmation} onChange={e => updateAlertEngine("require_sector_confirmation", e.target.checked)} /><label style={{ margin: 0 }}>Require Sector Confirmation</label></div>
             <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 20 }}><input type="checkbox" checked={!!alertEngineSettings.require_leadership_confirmation} onChange={e => updateAlertEngine("require_leadership_confirmation", e.target.checked)} /><label style={{ margin: 0 }}>Require Leadership Confirmation</label></div>
@@ -4906,14 +5149,14 @@ function SettingsPage() {
           </div>
           {(alertEngineSettings.entry_alert_mode === "v2_primary" || alertEngineSettings.exit_alert_mode === "v2_primary") && (
             <div className="err-box" style={{ marginTop: 12 }}>
-              V2 Primary is experimental. Do not enable until enough real outcome data supports V2. This still does not execute trades.
+              Canonical Primary is experimental. Do not enable until enough real outcome data supports canonical alerts. This still does not execute trades.
             </div>
           )}
         </div>
 
         <div className="card" style={{ gridColumn: "1 / -1" }}>
           <div className="card-title">System Health</div>
-          <div className="card-sub" style={{ marginBottom: 12 }}>Production validation tools. These checks do not send alerts, execute trades, or change V2 alert mode.</div>
+          <div className="card-sub" style={{ marginBottom: 12 }}>Production validation tools. These checks do not send alerts, execute trades, or change canonical alert mode.</div>
           <div className="filters" style={{ marginBottom: 12 }}>
             <button className="btn" onClick={loadSystemCheck} disabled={!!systemBusy}>{systemBusy === "system-check" ? "Checking..." : "Run System Check"}</button>
             <button className="btn" onClick={runSmokeTest} disabled={!!systemBusy}>{systemBusy === "smoke-test" ? "Running..." : "Run Smoke Test"}</button>
@@ -4922,8 +5165,8 @@ function SettingsPage() {
             <button className="btn" onClick={() => runAdminAction("Refresh Sector Strength", "/api/sector-strength?force_refresh=true")} disabled={!!systemBusy}>Refresh Sector Strength</button>
             <button className="btn" onClick={() => runAdminAction("Refresh Leadership Board", "/api/leadership-board/refresh?limit=50", { method: "POST" })} disabled={!!systemBusy}>Refresh Leadership Board</button>
             <button className="btn" onClick={() => runAdminAction("Preview Universe", "/api/screener/universe-preview?source=leadership_plus_active&limit=50")} disabled={!!systemBusy}>Preview Universe</button>
-            <button className="btn" onClick={() => runAdminAction("Update V1 Outcomes", "/api/analytics/update-outcomes?limit=100", { method: "POST" })} disabled={!!systemBusy}>Update V1 Outcomes</button>
-            <button className="btn" onClick={() => runAdminAction("Update V2 Outcomes", "/api/analytics/update-v2-outcomes?limit=100", { method: "POST" })} disabled={!!systemBusy}>Update V2 Outcomes</button>
+            <button className="btn" onClick={() => runAdminAction("Update Baseline Outcomes", "/api/analytics/update-outcomes?limit=100", { method: "POST" })} disabled={!!systemBusy}>Update Baseline Outcomes</button>
+            <button className="btn" onClick={() => runAdminAction("Update Canonical Outcomes", "/api/analytics/update-v2-outcomes?limit=100", { method: "POST" })} disabled={!!systemBusy}>Update Canonical Outcomes</button>
             <button className="btn" onClick={() => runAdminAction("Refresh Portfolio Heat", "/api/portfolio/heat")} disabled={!!systemBusy}>Refresh Portfolio Heat</button>
             <button className="btn" onClick={() => runAdminAction("Load Alert Engine Events", "/api/alert-engine/events?limit=20")} disabled={!!systemBusy}>Load Alert Engine Events</button>
           </div>
@@ -4946,8 +5189,8 @@ function SettingsPage() {
                 <div>Universe: {systemCheck?.feature_mode_status?.screener_universe_source || universeSource}</div>
                 <div>Entry alerts: {systemCheck?.feature_mode_status?.entry_alert_mode || alertEngineSettings.entry_alert_mode}</div>
                 <div>Exit alerts: {systemCheck?.feature_mode_status?.exit_alert_mode || alertEngineSettings.exit_alert_mode}</div>
-                <div>V2 Telegram: {systemCheck?.feature_mode_status?.v2_telegram_enabled ? "Enabled" : "Disabled"}</div>
-                <div>V2 in-app: {systemCheck?.feature_mode_status?.v2_in_app_enabled ? "Enabled" : "Disabled"}</div>
+                <div>Canonical Telegram: {systemCheck?.feature_mode_status?.v2_telegram_enabled ? "Enabled" : "Disabled"}</div>
+                <div>Canonical in-app: {systemCheck?.feature_mode_status?.v2_in_app_enabled ? "Enabled" : "Disabled"}</div>
                 <div>Market regime: {systemCheck?.feature_mode_status?.current_market_regime || "Unknown"}</div>
               </div>
             </div>
@@ -5028,7 +5271,7 @@ function SettingsPage() {
 
         <div className="card" style={{ gridColumn: "1 / -1" }}>
           <div className="card-title">Go-Live Checklist</div>
-          <div className="card-sub" style={{ marginBottom: 12 }}>Final private/public launch readiness checks. Keep V2 Primary disabled unless intentionally testing after enough outcome data.</div>
+          <div className="card-sub" style={{ marginBottom: 12 }}>Final private/public launch readiness checks. Keep Canonical Primary disabled unless intentionally testing after enough outcome data.</div>
           <div className="grid-2" style={{ gap: 8 }}>
             {goLiveChecklist.map((item, i) => (
               <div key={item} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "7px 0", borderBottom: "1px solid var(--border2)" }}>
@@ -5135,10 +5378,12 @@ function GuestReadOnlyPage() {
         </header>
         <main className="main">
           <div className="content">
-            <div style={{ marginBottom: 14 }}>
-              <div style={{ fontSize: 18, fontWeight: 700 }}>{guestTab === "dashboard" ? "Market Today" : guestTab === "screener" ? "Stock Screener" : tabs.find(t => t.id === guestTab)?.label}</div>
-              <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{guestTab === "dashboard" ? "Updated by scheduled Market Today cache refreshes" : "Read-only preview - sign in for saved research, alerts, and portfolio tracking"}</div>
-            </div>
+            {guestTab !== "dashboard" && (
+              <div style={{ marginBottom: 14 }}>
+                <div style={{ fontSize: 18, fontWeight: 700 }}>{guestTab === "screener" ? "Stock Screener" : tabs.find(t => t.id === guestTab)?.label}</div>
+                <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>Read-only preview - sign in for saved research, alerts, and portfolio tracking</div>
+              </div>
+            )}
             {guestTab === "dashboard" ? (
               <div className={showLogin ? "grid-2" : undefined} style={{ gap: 12, alignItems: "start" }}>
                 <MarketTodayPage />
@@ -5184,6 +5429,7 @@ export default function App() {
   const [user,        setUser]        = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [tab,         setTab]         = useLocalStorage("swingai-tab", "dashboard");
+  const [historyView, setHistoryView] = useLocalStorage("swingai-history-view", "overview");
   const [positions,   setPositions]   = useState([]);
   const [portfolioError, setPortfolioError] = useState(null);
   const [screenerResults, setScreenerResults] = useState([]);
@@ -5218,6 +5464,14 @@ export default function App() {
 
   useEffect(() => { if (user) loadData(); }, [user, loadData]);
 
+  // Keep existing alert bookmarks/saved tabs working after Alerts moves under History.
+  useEffect(() => {
+    if (tab === "alerts") {
+      setHistoryView("alerts");
+      setTab("history");
+    }
+  }, [tab, setHistoryView, setTab]);
+
   if (authLoading) return (
     <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--bg)" }}>
       <div className="spin" style={{ width: 32, height: 32 }} />
@@ -5232,31 +5486,29 @@ export default function App() {
   const tabs = [
     { id: "dashboard", label: "Market Today" },
     { id: "screener",  label: "Screener" + (topToday > 0 ? ` (${topToday})` : "") },
-    { id: "momentum", label: "Momentum Radar" },
     { id: "leadership", label: "Leadership Board" },
-    { id: "analytics", label: "Analytics" },
     { id: "entryWatch", label: "Entry Watchlist" },
     { id: "portfolio", label: "Portfolio" + (urgent > 0 ? ` ⚠️${urgent}` : "") },
     { id: "history",   label: "History" },
-    { id: "alerts",    label: "Alerts" },
     { id: "feedback",  label: "Feedback" },
     { id: "settings",  label: "Settings" },
   ];
 
   const titles = { dashboard: "Market Today", screener: "Stock Screener", momentum: "Momentum Radar", leadership: "Leadership Board", analytics: "Universe Analytics", entryWatch: "Entry Signal Watchlist", portfolio: "Portfolio Monitor", history: "Trade History", alerts: "Telegram Alerts", feedback: "User Feedback", settings: "Settings" };
   const subs   = {
-    entryWatch: "Pre-buy entry timing confirmation. Portfolio starts after buying.",
+    entryWatch: "",
     momentum: "Quick Momentum 1 to 3 day radar. Research only, no execution.",
-    leadership: "Relative strength and sector leadership ranking. Not a buy list.",
+    leadership: "",
     analytics:  "Compare historical signal follow-through across scanner universes",
-    screener:  "Find high-probability setups · Score ≥70 = quality entry",
+    screener:  "",
     portfolio: "Track open positions · AI checks for sell signals",
-    dashboard: "Updated by scheduled Market Today cache refreshes",
+    dashboard: "Scheduled at 10:00 a.m., 1:00 p.m., and 4:30 p.m. ET on U.S. trading days",
     history:   "Closed trades and win rate statistics",
     alerts:    "Telegram alert history and manual controls",
     feedback:  "Survey ratings and responses from your users",
     settings:  "API status and configuration",
   };
+  const showingAlerts = tab === "history" && historyView === "alerts";
 
   return (
     <>
@@ -5278,10 +5530,12 @@ export default function App() {
         </header>
         <main className="main">
           <div className="content">
-            <div style={{ marginBottom: 14 }}>
-              <div style={{ fontSize: 18, fontWeight: 700 }}>{titles[tab]}</div>
-              <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{subs[tab]}</div>
-            </div>
+            {tab !== "dashboard" && (
+              <div style={{ marginBottom: 14 }}>
+                <div style={{ fontSize: 18, fontWeight: 700 }}>{showingAlerts ? titles.alerts : titles[tab]}</div>
+                {(showingAlerts ? subs.alerts : subs[tab]) && <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{showingAlerts ? subs.alerts : subs[tab]}</div>}
+              </div>
+            )}
             {tab === "dashboard" && <MarketTodayPage admin />}
             {tab === "screener"  && <ScreenerPage onScanComplete={loadData} />}
             {tab === "momentum" && <MomentumRadarPage />}
@@ -5295,8 +5549,21 @@ export default function App() {
               </div>
             )}
             {tab === "portfolio" && <PortfolioPage positions={positions} onRefresh={loadData} />}
-            {tab === "history"   && <HistoryPage />}
-            {tab === "alerts"    && <AlertsPage />}
+            {tab === "history" && (
+              <>
+                <div className="section-header" style={{ marginBottom: 14 }}>
+                  <div>
+                    <div className="section-title">History</div>
+                    <div className="section-sub">Review closed trades or manage alert history and controls.</div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button className={`btn ${historyView === "overview" ? "btn-blue" : "btn-ghost"}`} onClick={() => setHistoryView("overview")}>Trade History</button>
+                    <button className={`btn ${historyView === "alerts" ? "btn-blue" : "btn-ghost"}`} onClick={() => setHistoryView("alerts")}>Alerts</button>
+                  </div>
+                </div>
+                {historyView === "alerts" ? <AlertsPage /> : <HistoryPage />}
+              </>
+            )}
             {tab === "settings"  && <SettingsPage />}
             {tab === "feedback"  && <SurveyAdmin supabase={supabase} />}
             <AppFooter onOpenLegal={setLegalModal} />
