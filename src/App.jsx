@@ -4522,13 +4522,6 @@ function LeadershipBoardPage() {
     <div>
       <div className="card" style={{ marginBottom: 14 }}>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start", flexWrap: "wrap" }}>
-          <div>
-            <div className="card-title">Leadership Board</div>
-            <div style={{ color: "var(--muted)", fontSize: 12, lineHeight: 1.5 }}>
-              Leadership Board ranks relative strength and sector leadership. It does not mean immediate buy. Use Entry Ready / Wait for Confirmation for timing.
-              Excluded means the ticker was scanned but failed leadership qualification.
-            </div>
-          </div>
           <button className="btn btn-blue" onClick={() => loadBoard({ post: true, refresh: true })} disabled={refreshing}>
             {refreshing ? "Refreshing..." : "Refresh Board"}
           </button>
